@@ -38,7 +38,13 @@ function movement(m={}){
  return {airport:{iata:clean(m.airport?.iata)},scheduledTime:time(m.scheduledTime),revisedTime:time(m.revisedTime),runwayTime:time(m.runwayTime),terminal:clean(m.terminal),gate:clean(m.gate),baggageBelt:clean(m.baggageBelt),quality:Array.isArray(m.quality)?m.quality.map(clean):[]};
 }
 function cleanFlight(a){return {number:normalize(a.number),status:clean(a.status),airline:{name:clean(a.airline?.name)},departure:movement(a.departure),arrival:movement(a.arrival)}}
-function cached(row,now){return row?.fetched_at?JSON.parse(row.flights_json||'[]'):[]}
+function cached(row,now){try{const v=row?.fetched_at?JSON.parse(row.flights_json||'[]'):[];return Array.isArray(v)?v:[]}catch{return []}}
+export function mergeSnapshots(old,fresh){
+ const identity=f=>[f.number,f.departure?.airport?.iata,f.arrival?.airport?.iata,f.departure?.scheduledTime?.local].join('|');
+ const merge=(a,b)=>{if(b===null||b===undefined||b===''||(Array.isArray(b)&&!b.length))return a??b;if(typeof b==='object'&&!Array.isArray(b))return Object.fromEntries([...new Set([...Object.keys(a||{}),...Object.keys(b)])].map(k=>[k,merge(a?.[k],b[k])]));return b};
+ const counts=new Map();for(const f of fresh)counts.set(identity(f),(counts.get(identity(f))||0)+1);
+ return fresh.map(f=>{const matches=old.filter(o=>identity(o)===identity(f));return matches.length===1&&counts.get(identity(f))===1?merge(matches[0],f):f});
+}
 
 export async function lookup(env,number,date,now=Date.now()){
  const db=env.DB,key=normalize(number)+'|'+date;
@@ -69,7 +75,9 @@ export async function lookup(env,number,date,now=Date.now()){
    flights=payload.slice(0,30).map(cleanFlight).filter(f=>f.number===normalize(number)&&f.departure.scheduledTime.local.slice(0,10)===date);
   }
  }catch{error='provider_unavailable'}
+ if(!error&&!flights?.length)error='flight_not_found';
  if(error){await db.prepare('UPDATE flight_api_cache SET error=? WHERE cache_key=?').bind(error,key).run();return {flights:old,fetchedAt:row?.fetched_at,lastAttemptAt:now,error}}
+ flights=mergeSnapshots(old,flights);
  await db.prepare('UPDATE flight_api_cache SET fetched_at=?,flights_json=?,error=NULL WHERE cache_key=?').bind(now,JSON.stringify(flights),key).run();
  return {flights,fetchedAt:now,lastAttemptAt:now};
 }
@@ -91,7 +99,7 @@ export async function refreshInfo(env,now=Date.now()){
  const s=await env.DB.prepare('SELECT checked_at,state FROM flight_api_scheduler WHERE id=1').first();
  return {configured:!!env.AERODATABOX_KEY,budgetLimit:400,budgetUsed:r.used,budgetWindow:'rolling 31 days',checkedAt:s?.checked_at||null,state:!env.AERODATABOX_KEY?'missing_key':s?.state||'waiting',intervalMinutes:60,leadHours:6};
 }
-function arrivalInstant(f){const start=departureInstant(f);if(start===null||!/^([01]\\d|2[0-3]):[0-5]\\d$/.test(f.arrive||''))return null;const d=f.arriveDate||f.arrivalDate||f.date;if(!/^\\d{4}-\\d\\d-\\d\\d$/.test(d||''))return null;const end=departureInstant({...f,date:d,depart:f.arrive,departTZ:f.arriveTZ,from:f.to});if(end===null)return null;let result=end;if(!f.arriveDate&&!f.arrivalDate){while(result<start)result+=24*HOUR;if(result-start>36*HOUR)return null}return result}
+function arrivalInstant(f){const start=departureInstant(f);if(start===null||!/^([01]\d|2[0-3]):[0-5]\d$/.test(f.arrive||''))return null;const d=f.arriveDate||f.arrivalDate||f.date;if(!/^\d{4}-\d\d-\d\d$/.test(d||''))return null;const end=departureInstant({...f,date:d,depart:f.arrive,departTZ:f.arriveTZ,from:f.to});if(end===null)return null;let result=end;if(!f.arriveDate&&!f.arrivalDate){while(result<start)result+=24*HOUR;if(result-start>36*HOUR)return null}return result}
 export function imminent(f,now){const start=departureInstant(f);if(start===null||start-now>6*HOUR)return false;const arrival=arrivalInstant(f);if(arrival!==null&&now>arrival+2*HOUR)return false;if(arrival===null&&now>start+24*HOUR)return false;if(f.live?.found&&/^(Arrived|Landed|Canceled|Cancelled|Diverted)$/i.test(f.live.status||''))return false;return true}
 export async function refreshFlights(env,now=Date.now()){
  const db=env.DB;
